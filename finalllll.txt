@@ -1,0 +1,172 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// --- Temperature sensor setup ---
+#define ONE_WIRE_BUS 13   // yellow wire connected to GPIO13
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+float temperatureC = 0.0;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ---- Pins / ADC ----
+const int VOLTAGE_SENSOR_PIN = 35;
+const int CURRENT_SENSOR_PIN = 34;
+#define BUZZER_PIN 19  // 🔔 Added: Active buzzer pin
+
+// ---- ADC & scaling ----
+const float VREF = 3.3f;
+const int   ADC_MAX = 4095;
+const float DIVIDER_RATIO = 5.0f;   // adjust with multimeter
+
+// ---- ACS712 parameters ----
+const float SENS = 0.185f;  // 0.185 (5A), 0.100 (20A), 0.066 (30A)
+
+// ---- Filters ----
+const int   CURR_BURST_SAMPLES = 40;
+const float DEADBAND_A = 0.03f;
+const float NOLOAD_A   = 0.02f;
+const unsigned long NOLOAD_TIME_MS = 4000;
+const float ALPHA_I = 0.12f;
+const float ALPHA_V = 0.15f;
+
+// ---- State ----
+float zeroCurrentVoltage = 0.0f;
+float I_smooth = 0.0f;
+float V_smooth = 0.0f;
+unsigned long lastBelowTime = 0;
+unsigned long lastSwitch = 0;
+int screen = 0;
+
+// ---- Helpers ----
+inline float adcToV(int raw) { return (raw * VREF) / ADC_MAX; }
+
+int readMedianADC(int pin) {
+  int a[5];
+  for (int i = 0; i < 5; i++) a[i] = analogRead(pin);
+  for (int i = 0; i < 5; i++) {
+    for (int j = i + 1; j < 5; j++) {
+      if (a[j] < a[i]) { int t = a[i]; a[i] = a[j]; a[j] = t; }
+    }
+  }
+  return a[2];
+}
+
+float readAveragedVolts(int pin, int N) {
+  long sum = 0;
+  for (int i = 0; i < N; i++) sum += analogRead(pin);
+  return adcToV(sum / (float)N);
+}
+
+void calibrateZero() {
+  lcd.clear();
+  lcd.setCursor(0,0); lcd.print("Calibrating...");
+  delay(1500);
+
+  const int N = 2000;
+  long s = 0;
+  for (int i = 0; i < N; i++) {
+    s += analogRead(CURRENT_SENSOR_PIN);
+    delayMicroseconds(200);
+  }
+  zeroCurrentVoltage = adcToV(s / (float)N);
+
+  lcd.clear();
+  lcd.setCursor(0,0); lcd.print("Zero set:");
+  lcd.setCursor(0,1); lcd.print(zeroCurrentVoltage, 3); lcd.print(" V");
+  delay(1000);
+  lcd.clear();
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  lcd.init();
+  lcd.backlight();
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(CURRENT_SENSOR_PIN, ADC_11db);
+  analogSetPinAttenuation(VOLTAGE_SENSOR_PIN, ADC_11db);
+
+  pinMode(BUZZER_PIN, OUTPUT);   // 🔔 Added: set buzzer pin as output
+
+  calibrateZero();
+  lastBelowTime = millis();
+
+  sensors.begin();
+  sensors.setResolution(9);
+}
+
+void loop() {
+  // ---- Voltage ----
+  float vOut = readAveragedVolts(VOLTAGE_SENSOR_PIN, 40);
+  float vActual = vOut * DIVIDER_RATIO;
+  V_smooth = (1.0f - ALPHA_V) * V_smooth + ALPHA_V * vActual;
+
+  // ---- Current ----
+  long sumADC = 0;
+  for (int i = 0; i < CURR_BURST_SAMPLES; i++) {
+    sumADC += readMedianADC(CURRENT_SENSOR_PIN);
+    delayMicroseconds(200);
+  }
+  float adcAvg = sumADC / (float)CURR_BURST_SAMPLES;
+  float vCurr  = adcToV(adcAvg);
+
+  float I = (vCurr - zeroCurrentVoltage) / SENS;
+  if (I < 0) I = -I;
+  if (I < DEADBAND_A) I = 0.0f;
+  I_smooth = (1.0f - ALPHA_I) * I_smooth + ALPHA_I * I;
+
+  if (I_smooth < NOLOAD_A) {
+    if (millis() - lastBelowTime > NOLOAD_TIME_MS) {
+      zeroCurrentVoltage = 0.999f * zeroCurrentVoltage + 0.001f * vCurr;
+      lastBelowTime = millis();
+    }
+  } else {
+    lastBelowTime = millis();
+  }
+
+  // ---- Power ----
+  float P = V_smooth * I_smooth;
+
+  // ---- Temperature ----
+  static unsigned long lastTempRead = 0;
+  if (millis() - lastTempRead > 1000) {
+    sensors.requestTemperatures();
+    temperatureC = sensors.getTempCByIndex(0);
+    lastTempRead = millis();
+  }
+
+  // ---- Buzzer condition ---- 🔔 Added
+  if (V_smooth > 3.5 || (I_smooth * 1000.0f) > 300.0f) {  
+    digitalWrite(BUZZER_PIN, HIGH);  // Buzz ON
+  } else {
+    digitalWrite(BUZZER_PIN, LOW);   // Buzz OFF
+  }
+
+  // ---- Send CSV (clean format for Python) ----
+  Serial.print(V_smooth, 2);
+  Serial.print(",");
+  Serial.print(I_smooth, 3);   // Amps
+  Serial.print(",");
+  Serial.println(temperatureC, 1);
+
+  // ---- LCD Display ----
+  if (millis() - lastSwitch > 2000) {
+    screen = (screen + 1) % 2;
+    lastSwitch = millis();
+    lcd.clear();
+  }
+
+  if (screen == 0) {
+    lcd.setCursor(0,0); lcd.print("V:"); lcd.print(V_smooth, 2);
+    lcd.setCursor(0,1); lcd.print("I:"); lcd.print(I_smooth*1000.0f, 1); lcd.print("mA");
+  } else {
+    lcd.setCursor(0,0); lcd.print("P:"); lcd.print(P, 2); lcd.print("W");
+    lcd.setCursor(0,1); lcd.print("T:"); lcd.print(temperatureC, 1); lcd.print((char)223); lcd.print("C");
+  }
+
+  delay(500); // smoother update rate
+}
